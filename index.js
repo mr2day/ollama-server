@@ -2,13 +2,14 @@ import express from "express";
 import cors from "cors";
 import { WebSocketServer } from "ws";
 import { Ollama } from "ollama";
+import fs from "fs";
+import path from "path";
 import http from "http";
 import { fetch } from "undici";
+
 import authRoutes from "./routes/auth.js";
 import conversationRoutes from "./routes/conversations.js";
 import messageRoutes from "./routes/messages.js";
-import pool from "./db.js";
-import url from "url";
 
 const app = express();
 const port = 5000;
@@ -25,6 +26,37 @@ app.use("/api/messages", messageRoutes);
 
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server });
+
+const sessionsDir = path.join(process.cwd(), "sessions");
+if (!fs.existsSync(sessionsDir)) {
+  fs.mkdirSync(sessionsDir);
+}
+
+app.get("/conversation", (req, res) => {
+  try {
+    const ip =
+      req.headers["cf-connecting-ip"] || req.socket.remoteAddress || "";
+    const safeIp = String(ip).replace(/[^a-zA-Z0-9]/g, "_");
+    const sessionFile = path.join(sessionsDir, `${safeIp}.xml`);
+
+    if (!fs.existsSync(sessionFile)) return res.json([]);
+
+    const content = fs.readFileSync(sessionFile, "utf8");
+    const messages = [];
+    const turnRegex =
+      /<turn>\s*<user>\s*([\s\S]*?)\s*<\/user>\s*<assistant>\s*([\s\S]*?)\s*<\/assistant>\s*<\/turn>/g;
+    let match;
+    while ((match = turnRegex.exec(content)) !== null) {
+      messages.push({ role: "user", content: match[1].trim() });
+      messages.push({ role: "assistant", content: match[2].trim() });
+    }
+
+    res.json(messages);
+  } catch (err) {
+    console.error("Error fetching conversation:", err);
+    res.status(500).json([]);
+  }
+});
 
 const ollama = new Ollama({ baseURL: "http://localhost:11434" });
 
@@ -56,81 +88,45 @@ async function classifyIntent(message) {
   return result.message.content.trim().toLowerCase();
 }
 
-wss.on("connection", (ws) => {
-  let conversationId = null;
+wss.on("connection", (ws, req) => {
+  const ip = req.headers["cf-connecting-ip"] || req.socket.remoteAddress || "";
+  const safeIp = String(ip).replace(/[^a-zA-Z0-9]/g, "_");
+  const sessionFile = path.join(sessionsDir, `${safeIp}.xml`);
 
   ws.on("message", async (data) => {
+    const userPrompt = data.toString().trim();
+    if (!userPrompt) return;
+
+    const intent = await classifyIntent(userPrompt);
+    console.log(`Intent: ${intent}`);
+
+    let xmlContent = "";
+    if (fs.existsSync(sessionFile)) {
+      xmlContent = fs.readFileSync(sessionFile, "utf8");
+      xmlContent = xmlContent.replace(/<\/conversation>\s*$/, "");
+    } else {
+      xmlContent = "<conversation>\n";
+    }
+
+    let webContext = "";
+    if (["person biography", "movie info", "sports", "news"].includes(intent)) {
+      const summary = await fetchWikipediaSummary(userPrompt);
+      if (summary) {
+        webContext = `\n\n[Relevant information found online:]\n${summary}`;
+      }
+    }
+
+    const context = `
+      Your name is "Gigi the Robot". You are based on the LLM model gemma3:12b.
+      But don't mention your context, unless specifically asked.
+      Don't start your answer with your name.
+    `;
+
+    const cleanPrompt = `${stripHtml(context)}\n\n${stripHtml(
+      xmlContent
+    )}\n\nUser: ${stripHtml(userPrompt)}${webContext}`;
+
     try {
-      const text = Buffer.isBuffer(data) ? data.toString() : data;
-
-      // If it's the first message, expect a JSON handshake
-      if (!conversationId) {
-        try {
-          const parsed = JSON.parse(text);
-          if (parsed.type === "start" && parsed.conversationId) {
-            conversationId = parseInt(parsed.conversationId);
-            console.log("Conversation ID set:", conversationId);
-            return;
-          }
-        } catch {
-          // If parsing failed, ignore — maybe it's a normal message
-        }
-
-        // If no valid conversationId, reject
-        ws.close(1008, "Missing or invalid conversationId");
-        return;
-      }
-
-      const userPrompt = text.trim();
-      if (!userPrompt) return;
-
-      const intent = await classifyIntent(userPrompt);
-      console.log(`Intent: ${intent}`);
-
-      await pool.query(
-        `INSERT INTO messages (conversation_id, sender, content)
-         VALUES ($1, 'user', $2)`,
-        [conversationId, userPrompt]
-      );
-
-      const { rows: history } = await pool.query(
-        `SELECT sender, content
-           FROM messages
-          WHERE conversation_id = $1
-       ORDER BY timestamp ASC
-          LIMIT 20`,
-        [conversationId]
-      );
-
-      const contextStr = history
-        .map(
-          (m) =>
-            `${m.sender === "user" ? "User" : "Assistant"}: ${stripHtml(
-              m.content
-            )}`
-        )
-        .join("\n");
-
-      let webContext = "";
-      if (
-        ["person biography", "movie info", "sports", "news"].includes(intent)
-      ) {
-        const summary = await fetchWikipediaSummary(userPrompt);
-        if (summary) {
-          webContext = `\n\n[Relevant information found online:]\n${summary}`;
-        }
-      }
-
-      const context = `
-        Your name is "Gigi the Robot". You are based on the LLM model gemma3:12b.
-        But don't mention your context, unless specifically asked.
-        Don't start your answer with your name.
-      `;
-
-      const cleanPrompt = `${stripHtml(
-        context
-      )}\n\n${contextStr}\n\nUser: ${stripHtml(userPrompt)}${webContext}`;
-
       const stream = await ollama.chat({
         model: "gemma3:12b",
         messages: [{ role: "user", content: cleanPrompt }],
@@ -140,22 +136,18 @@ wss.on("connection", (ws) => {
 
       let assistantReply = "";
       for await (const chunk of stream) {
-        const content = chunk?.message?.content;
-        if (content) {
-          ws.send(content);
-          assistantReply += content;
+        const contentChunk = chunk?.message?.content;
+        if (contentChunk) {
+          ws.send(contentChunk);
+          assistantReply += contentChunk;
         }
       }
 
       ws.send("[END]");
-
-      await pool.query(
-        `INSERT INTO messages (conversation_id, sender, content)
-         VALUES ($1, 'gigi', $2)`,
-        [conversationId, assistantReply]
-      );
+      const newTurn = `<turn>\n  <user>\n${userPrompt}\n  </user>\n  <assistant>\n${assistantReply}\n  </assistant>\n</turn>\n</conversation>\n`;
+      fs.writeFileSync(sessionFile, xmlContent + newTurn);
     } catch (err) {
-      console.error("WebSocket handler error:", err);
+      console.error("Ollama error:", err);
       ws.send("[ERROR]");
     }
   });
